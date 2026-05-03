@@ -30,9 +30,40 @@ class DataStorage:
         if not os.path.exists(self.scan_history_dir):
             os.makedirs(self.scan_history_dir)
             
+        self.max_records = config.MAX_HISTORY_RECORDS
+        
     def _generate_filename(self, prefix: str, extension: str) -> str:
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         return f"{prefix}_{timestamp}.{extension}"
+        
+    def _cleanup_old_history(self):
+        try:
+            if not os.path.exists(self.scan_history_dir):
+                return
+                
+            files = []
+            for filename in os.listdir(self.scan_history_dir):
+                if filename.endswith('.json') and filename.startswith('scan_history_'):
+                    filepath = os.path.join(self.scan_history_dir, filename)
+                    try:
+                        mtime = os.path.getmtime(filepath)
+                        files.append((filepath, filename, mtime))
+                    except:
+                        continue
+                        
+            if len(files) <= self.max_records:
+                return
+                
+            files.sort(key=lambda x: x[2], reverse=True)
+            
+            for filepath, filename, _ in files[self.max_records:]:
+                try:
+                    os.remove(filepath)
+                except:
+                    pass
+                    
+        except Exception as e:
+            print(f"清理历史记录失败: {e}")
         
     def export_to_text(self, results: List[Dict], filepath: str = None) -> str:
         if filepath is None:
@@ -107,6 +138,8 @@ class DataStorage:
             raise Exception(f"导出JSON失败: {str(e)}")
             
     def save_scan_history(self, results: List[Dict], network: str) -> str:
+        self._cleanup_old_history()
+        
         filename = self._generate_filename("scan_history", "json")
         filepath = os.path.join(self.scan_history_dir, filename)
         
@@ -135,7 +168,7 @@ class DataStorage:
             files = [f for f in os.listdir(self.scan_history_dir) if f.endswith('.json')]
             files.sort(reverse=True)
             
-            for filename in files[:20]:
+            for filename in files[:self.max_records]:
                 filepath = os.path.join(self.scan_history_dir, filename)
                 try:
                     with open(filepath, 'r', encoding='utf-8') as f:

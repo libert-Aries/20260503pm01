@@ -11,55 +11,91 @@ from PyQt5.QtWidgets import (
     QMessageBox, QFileDialog, QHeaderView, QSplitter, QFrame,
     QComboBox, QSpinBox, QTabWidget
 )
-from PyQt5.QtCore import Qt, QThread, pyqtSignal, QTimer
+from PyQt5.QtCore import Qt, QThread, pyqtSignal, QTimer, QObject
 from PyQt5.QtGui import QFont
 
 import config
-from network.ip_scanner import IPScanner, get_local_network
+from network.ip_scanner import IPScanner, get_local_network, parse_network_input
 from network.port_scanner import PortScanner
 from utils.data_storage import DataStorage
 
 
-class ScanWorker(QThread):
-    progress_signal = pyqtSignal(int, int)
+class IPScanWorker(QThread):
+    progress_signal = pyqtSignal(int, int, str)
+    found_signal = pyqtSignal(str)
+    finished_signal = pyqtSignal(list)
+    error_signal = pyqtSignal(str)
+    stopped_signal = pyqtSignal()
+    
+    def __init__(self, network: str, scanner: IPScanner):
+        super().__init__()
+        self.network = network
+        self.scanner = scanner
+        
+    def run(self):
+        try:
+            def progress_callback(current, total):
+                self.progress_signal.emit(current, total, "ip")
+                
+            def found_callback(ip):
+                self.found_signal.emit(ip)
+                
+            alive_ips = self.scanner.scan_ips_alive(
+                network=self.network,
+                progress_callback=progress_callback
+            )
+            
+            if self.scanner.is_ip_scan_stopped():
+                self.stopped_signal.emit()
+            else:
+                self.finished_signal.emit(alive_ips)
+                
+        except Exception as e:
+            self.error_signal.emit(str(e))
+
+
+class InfoScanWorker(QThread):
+    progress_signal = pyqtSignal(int, int, str)
     result_signal = pyqtSignal(dict)
     finished_signal = pyqtSignal(list, float)
     error_signal = pyqtSignal(str)
+    stopped_signal = pyqtSignal()
     
-    def __init__(self, network: str, scan_ports: bool = False, ports: List[int] = None):
+    def __init__(self, ips: List[str], scan_ports: bool, ports: List[int], scanner: IPScanner):
         super().__init__()
-        self.network = network
+        self.ips = ips
         self.scan_ports = scan_ports
-        self.ports = ports or config.DEFAULT_PORTS
-        self.scanner = IPScanner()
+        self.ports = ports
+        self.scanner = scanner
         self.start_time = 0
         
     def run(self):
         try:
             self.start_time = time.time()
             
-            results = self.scanner.scan_network(
-                network=self.network,
-                progress_callback=self.on_progress,
-                result_callback=self.on_result,
+            def progress_callback(current, total):
+                self.progress_signal.emit(current, total, "info")
+                
+            def result_callback(result):
+                self.result_signal.emit(result)
+                
+            results = self.scanner.scan_ips_info(
+                ips=self.ips,
+                progress_callback=progress_callback,
+                result_callback=result_callback,
                 scan_ports=self.scan_ports,
                 ports=self.ports
             )
             
             elapsed_time = time.time() - self.start_time
-            self.finished_signal.emit(results, elapsed_time)
             
+            if self.scanner.is_port_scan_stopped():
+                self.stopped_signal.emit()
+            else:
+                self.finished_signal.emit(results, elapsed_time)
+                
         except Exception as e:
             self.error_signal.emit(str(e))
-            
-    def stop(self):
-        self.scanner.stop()
-        
-    def on_progress(self, current: int, total: int):
-        self.progress_signal.emit(current, total)
-        
-    def on_result(self, result: Dict):
-        self.result_signal.emit(result)
 
 
 class HistoryTab(QWidget):
@@ -80,6 +116,10 @@ class HistoryTab(QWidget):
         control_layout.addWidget(self.refresh_btn)
         control_layout.addStretch()
         layout.addLayout(control_layout)
+        
+        info_label = QLabel(f"最多保留 {config.MAX_HISTORY_RECORDS} 条历史记录，超出自动删除旧记录")
+        info_label.setStyleSheet("color: gray; font-size: 11px;")
+        layout.addWidget(info_label)
         
         self.history_table = QTableWidget()
         self.history_table.setColumnCount(4)
@@ -137,13 +177,19 @@ class HistoryTab(QWidget):
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("局域网IP扫描工具")
-        self.setMinimumSize(1000, 700)
+        self.setWindowTitle("局域网IP扫描工具 v2.0")
+        self.setMinimumSize(1050, 750)
         
         self.scan_results: List[Dict] = []
-        self.scan_worker: ScanWorker = None
+        self.ip_scan_worker: IPScanWorker = None
+        self.info_scan_worker: InfoScanWorker = None
+        
+        self.scanner = IPScanner()
         self.data_storage = DataStorage()
         self.port_scanner = PortScanner()
+        
+        self._ip_scan_start_time = 0
+        self._total_elapsed_time = 0
         
         self._setup_ui()
         self._connect_signals()
@@ -167,7 +213,7 @@ class MainWindow(QMainWindow):
         network_layout.addWidget(network_label)
         
         self.network_input = QLineEdit()
-        self.network_input.setPlaceholderText("例如: 192.168.1.0/24 或 192.168.1.1-192.168.1.255")
+        self.network_input.setPlaceholderText("例如: 192.168.1.0/24 或 192.168.1.1-192.168.1.100")
         network_layout.addWidget(self.network_input)
         
         self.auto_detect_btn = QPushButton("自动检测")
@@ -182,13 +228,13 @@ class MainWindow(QMainWindow):
         self.scan_ports_cb.setChecked(False)
         options_layout.addWidget(self.scan_ports_cb)
         
-        ports_label = QLabel("常用端口:")
+        ports_label = QLabel("端口范围:")
         options_layout.addWidget(ports_label)
         
         self.ports_combo = QComboBox()
         self.ports_combo.addItems([
             "常用服务端口 (21,22,80,443,3389等)",
-            "全部常用端口",
+            "全部常用端口 (24个)",
             "自定义端口"
         ])
         self.ports_combo.setEnabled(False)
@@ -235,11 +281,39 @@ class MainWindow(QMainWindow):
         progress_group = QGroupBox("扫描进度")
         progress_layout = QVBoxLayout(progress_group)
         
-        self.progress_bar = QProgressBar()
-        self.progress_bar.setMinimum(0)
-        self.progress_bar.setMaximum(100)
-        self.progress_bar.setValue(0)
-        progress_layout.addWidget(self.progress_bar)
+        ip_progress_layout = QHBoxLayout()
+        self.ip_stage_label = QLabel("阶段1: IP存活检测")
+        self.ip_stage_label.setMinimumWidth(120)
+        ip_progress_layout.addWidget(self.ip_stage_label)
+        
+        self.ip_progress_bar = QProgressBar()
+        self.ip_progress_bar.setMinimum(0)
+        self.ip_progress_bar.setMaximum(100)
+        self.ip_progress_bar.setValue(0)
+        ip_progress_layout.addWidget(self.ip_progress_bar)
+        
+        self.ip_progress_label = QLabel("0/0 个IP")
+        self.ip_progress_label.setMinimumWidth(80)
+        ip_progress_layout.addWidget(self.ip_progress_label)
+        
+        progress_layout.addLayout(ip_progress_layout)
+        
+        info_progress_layout = QHBoxLayout()
+        self.info_stage_label = QLabel("阶段2: 详细信息获取")
+        self.info_stage_label.setMinimumWidth(120)
+        info_progress_layout.addWidget(self.info_stage_label)
+        
+        self.info_progress_bar = QProgressBar()
+        self.info_progress_bar.setMinimum(0)
+        self.info_progress_bar.setMaximum(100)
+        self.info_progress_bar.setValue(0)
+        info_progress_layout.addWidget(self.info_progress_bar)
+        
+        self.info_progress_label = QLabel("0/0 台主机")
+        self.info_progress_label.setMinimumWidth(80)
+        info_progress_layout.addWidget(self.info_progress_label)
+        
+        progress_layout.addLayout(info_progress_layout)
         
         status_layout = QHBoxLayout()
         self.status_label = QLabel("就绪")
@@ -265,7 +339,14 @@ class MainWindow(QMainWindow):
         self.results_table.setHorizontalHeaderLabels([
             "序号", "IP地址", "MAC地址", "设备名", "开放端口"
         ])
-        self.results_table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        self.results_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Fixed)
+        self.results_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.Fixed)
+        self.results_table.horizontalHeader().setSectionResizeMode(2, QHeaderView.Fixed)
+        self.results_table.horizontalHeader().setSectionResizeMode(3, QHeaderView.Stretch)
+        self.results_table.horizontalHeader().setSectionResizeMode(4, QHeaderView.Stretch)
+        self.results_table.setColumnWidth(0, 50)
+        self.results_table.setColumnWidth(1, 120)
+        self.results_table.setColumnWidth(2, 140)
         self.results_table.setSelectionBehavior(QTableWidget.SelectRows)
         self.results_table.setAlternatingRowColors(True)
         self.tab_widget.addTab(self.results_table, "扫描结果")
@@ -284,32 +365,30 @@ class MainWindow(QMainWindow):
         self.export_btn.clicked.connect(self._export_results)
         
         self.scan_ports_cb.stateChanged.connect(self._on_scan_ports_changed)
+        self.ports_combo.currentIndexChanged.connect(self._on_ports_combo_changed)
         
     def _on_scan_ports_changed(self, state):
         enabled = state == Qt.Checked
         self.ports_combo.setEnabled(enabled)
-        self.custom_ports_label.setEnabled(enabled and self.ports_combo.currentIndex() == 2)
-        self.custom_ports_input.setEnabled(enabled and self.ports_combo.currentIndex() == 2)
+        is_custom = enabled and self.ports_combo.currentIndex() == 2
+        self.custom_ports_label.setEnabled(is_custom)
+        self.custom_ports_input.setEnabled(is_custom)
+        
+    def _on_ports_combo_changed(self, index):
+        if not self.scan_ports_cb.isChecked():
+            return
+            
+        is_custom = index == 2
+        self.custom_ports_label.setEnabled(is_custom)
+        self.custom_ports_input.setEnabled(is_custom)
         
     def _auto_detect_network(self):
         network = get_local_network()
         self.network_input.setText(network)
         
     def _validate_network(self, network_str: str) -> bool:
-        try:
-            ipaddress.ip_network(network_str, strict=False)
-            return True
-        except ValueError:
-            if '-' in network_str:
-                parts = network_str.split('-')
-                if len(parts) == 2:
-                    try:
-                        ipaddress.ip_address(parts[0].strip())
-                        ipaddress.ip_address(parts[1].strip())
-                        return True
-                    except:
-                        pass
-            return False
+        ips = parse_network_input(network_str)
+        return len(ips) > 0
             
     def _get_ports_to_scan(self) -> List[int]:
         if not self.scan_ports_cb.isChecked():
@@ -342,66 +421,134 @@ class MainWindow(QMainWindow):
             return
             
         if not self._validate_network(network):
-            QMessageBox.warning(self, "提示", "网段格式不正确，请输入正确的网段\n例如: 192.168.1.0/24 或 192.168.1.1-192.168.1.255")
+            QMessageBox.warning(self, "提示", "网段格式不正确，请输入正确的网段\n例如: 192.168.1.0/24 或 192.168.1.1-192.168.1.100")
             return
             
         self._clear_results()
+        self._reset_progress_bars()
         
-        ports_to_scan = self._get_ports_to_scan()
-        scan_ports = len(ports_to_scan) > 0
+        self.ports_to_scan = self._get_ports_to_scan()
+        self.scan_ports_flag = len(self.ports_to_scan) > 0
+        self.current_network = network
         
-        self.scan_worker = ScanWorker(
-            network=network,
-            scan_ports=scan_ports,
-            ports=ports_to_scan
+        self._start_ip_scan()
+        
+    def _reset_progress_bars(self):
+        self.ip_progress_bar.setValue(0)
+        self.info_progress_bar.setValue(0)
+        self.ip_progress_label.setText("0/0 个IP")
+        self.info_progress_label.setText("0/0 台主机")
+        
+    def _start_ip_scan(self):
+        self._ip_scan_start_time = time.time()
+        
+        self.ip_scan_worker = IPScanWorker(
+            network=self.current_network,
+            scanner=self.scanner
         )
         
-        self.scan_worker.progress_signal.connect(self._on_progress)
-        self.scan_worker.result_signal.connect(self._on_result)
-        self.scan_worker.finished_signal.connect(self._on_scan_finished)
-        self.scan_worker.error_signal.connect(self._on_scan_error)
+        self.ip_scan_worker.progress_signal.connect(self._on_ip_progress)
+        self.ip_scan_worker.found_signal.connect(self._on_ip_found)
+        self.ip_scan_worker.finished_signal.connect(self._on_ip_scan_finished)
+        self.ip_scan_worker.error_signal.connect(self._on_scan_error)
+        self.ip_scan_worker.stopped_signal.connect(self._on_ip_scan_stopped)
         
-        self.scan_worker.start()
+        self.ip_scan_worker.start()
         
-        self.scan_btn.setEnabled(False)
-        self.stop_btn.setEnabled(True)
-        self.scan_ports_cb.setEnabled(False)
-        self.auto_detect_btn.setEnabled(False)
-        self.network_input.setEnabled(False)
-        self.export_btn.setEnabled(False)
+        self._set_scanning_ui(True)
         
-        self.status_label.setText("正在扫描...")
+        self.status_label.setText("阶段1: 正在检测存活IP...")
         self.status_label.setStyleSheet("color: blue;")
         
-    def _stop_scan(self):
-        if self.scan_worker and self.scan_worker.isRunning():
-            self.scan_worker.stop()
-            self.scan_worker.wait(3000)
+    def _start_info_scan(self, alive_ips: List[str]):
+        if not alive_ips:
+            self._scan_finished_cleanup()
+            self.status_label.setText("扫描完成，未发现在线主机")
+            self.status_label.setStyleSheet("color: gray;")
+            return
             
-        self._scan_finished_cleanup()
-        self.status_label.setText("扫描已停止")
+        self.info_scan_worker = InfoScanWorker(
+            ips=alive_ips,
+            scan_ports=self.scan_ports_flag,
+            ports=self.ports_to_scan,
+            scanner=self.scanner
+        )
+        
+        self.info_scan_worker.progress_signal.connect(self._on_info_progress)
+        self.info_scan_worker.result_signal.connect(self._on_result)
+        self.info_scan_worker.finished_signal.connect(self._on_info_scan_finished)
+        self.info_scan_worker.error_signal.connect(self._on_scan_error)
+        self.info_scan_worker.stopped_signal.connect(self._on_info_scan_stopped)
+        
+        self.info_scan_worker.start()
+        
+        if self.scan_ports_flag:
+            self.status_label.setText("阶段2: 正在获取设备信息并扫描端口...")
+        else:
+            self.status_label.setText("阶段2: 正在获取设备信息...")
+        self.status_label.setStyleSheet("color: blue;")
+        
+    def _set_scanning_ui(self, scanning: bool):
+        self.scan_btn.setEnabled(not scanning)
+        self.stop_btn.setEnabled(scanning)
+        self.scan_ports_cb.setEnabled(not scanning)
+        self.auto_detect_btn.setEnabled(not scanning)
+        self.network_input.setEnabled(not scanning)
+        self.export_btn.setEnabled(False)
+        
+    def _stop_scan(self):
+        if self.ip_scan_worker and self.ip_scan_worker.isRunning():
+            self.scanner.stop_ip_scan()
+            
+        if self.info_scan_worker and self.info_scan_worker.isRunning():
+            self.scanner.stop_port_scan()
+            
+        self.status_label.setText("正在停止...")
         self.status_label.setStyleSheet("color: orange;")
         
     def _scan_finished_cleanup(self):
-        self.scan_btn.setEnabled(True)
-        self.stop_btn.setEnabled(False)
-        self.scan_ports_cb.setEnabled(True)
-        self.auto_detect_btn.setEnabled(True)
-        self.network_input.setEnabled(True)
+        self._set_scanning_ui(False)
         
         if self.scan_results:
             self.export_btn.setEnabled(True)
             
-    def _on_progress(self, current: int, total: int):
+    def _on_ip_progress(self, current: int, total: int, stage: str):
         if total > 0:
             percentage = int((current / total) * 100)
-            self.progress_bar.setValue(percentage)
-            self.status_label.setText(f"扫描中... {current}/{total}")
+            self.ip_progress_bar.setValue(percentage)
+            self.ip_progress_label.setText(f"{current}/{total} 个IP")
+            
+            elapsed = time.time() - self._ip_scan_start_time
+            self.time_label.setText(f"耗时: {elapsed:.2f}秒")
+            
+    def _on_ip_found(self, ip: str):
+        pass
+        
+    def _on_ip_scan_finished(self, alive_ips: List[str]):
+        self.ip_progress_bar.setValue(100)
+        self.found_label.setText(f"发现: {len(alive_ips)}台主机")
+        
+        if alive_ips:
+            self._start_info_scan(alive_ips)
+        else:
+            self._scan_finished_cleanup()
+            self.status_label.setText("扫描完成，未发现在线主机")
+            self.status_label.setStyleSheet("color: gray;")
+            
+    def _on_ip_scan_stopped(self):
+        self._scan_finished_cleanup()
+        self.status_label.setText("IP扫描已停止")
+        self.status_label.setStyleSheet("color: orange;")
+        
+    def _on_info_progress(self, current: int, total: int, stage: str):
+        if total > 0:
+            percentage = int((current / total) * 100)
+            self.info_progress_bar.setValue(percentage)
+            self.info_progress_label.setText(f"{current}/{total} 台主机")
             
     def _on_result(self, result: Dict):
         self._add_result_to_table(result)
         self.scan_results.append(result)
-        self.found_label.setText(f"发现: {len(self.scan_results)}台主机")
         
     def _add_result_to_table(self, result: Dict, row: int = None):
         if row is None:
@@ -417,24 +564,40 @@ class MainWindow(QMainWindow):
         ports_str = self.port_scanner.format_ports_info(open_ports)
         self.results_table.setItem(row, 4, QTableWidgetItem(ports_str))
         
-    def _on_scan_finished(self, results: List[Dict], elapsed_time: float):
+    def _on_info_scan_finished(self, results: List[Dict], elapsed_time: float):
         self._scan_finished_cleanup()
         
-        self.time_label.setText(f"耗时: {elapsed_time:.2f}秒")
+        total_elapsed = time.time() - self._ip_scan_start_time
+        self.time_label.setText(f"总耗时: {total_elapsed:.2f}秒")
+        self._total_elapsed_time = total_elapsed
         
-        if results:
-            self.status_label.setText(f"扫描完成，共发现 {len(results)} 台主机")
+        if self.scan_results:
+            self.status_label.setText(f"扫描完成，共发现 {len(self.scan_results)} 台主机")
             self.status_label.setStyleSheet("color: green;")
             
             try:
-                network = self.network_input.text().strip()
-                self.data_storage.save_scan_history(results, network)
+                self.data_storage.save_scan_history(self.scan_results, self.current_network)
             except Exception as e:
                 print(f"保存历史记录失败: {e}")
         else:
             self.status_label.setText("扫描完成，未发现在线主机")
             self.status_label.setStyleSheet("color: gray;")
             
+    def _on_info_scan_stopped(self):
+        self._scan_finished_cleanup()
+        
+        total_elapsed = time.time() - self._ip_scan_start_time
+        self.time_label.setText(f"已耗时: {total_elapsed:.2f}秒")
+        
+        self.status_label.setText("扫描已停止，部分结果已获取")
+        self.status_label.setStyleSheet("color: orange;")
+        
+        if self.scan_results:
+            try:
+                self.data_storage.save_scan_history(self.scan_results, self.current_network)
+            except:
+                pass
+                
     def _on_scan_error(self, error_msg: str):
         self._scan_finished_cleanup()
         self.status_label.setText("扫描出错")
@@ -444,7 +607,7 @@ class MainWindow(QMainWindow):
     def _clear_results(self):
         self.scan_results.clear()
         self.results_table.setRowCount(0)
-        self.progress_bar.setValue(0)
+        self._reset_progress_bars()
         self.time_label.setText("耗时: 0.00秒")
         self.found_label.setText("发现: 0台主机")
         self.status_label.setText("就绪")
